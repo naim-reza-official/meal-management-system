@@ -1,0 +1,996 @@
+<script>
+var managerMode = 'tools';
+var activeMgrTab = 'overview';
+var openMemberMenu = null;
+var pendingScrollY = null;
+var formMemory = {};
+var mealState = { date: '', member: null, draft: { members: [], values: {} } };
+var currentData = null;
+var hasRendered = false;
+var busy = false;
+var toastTimer = null;
+var authToken = null;
+var pendingLoginEmail = '';
+var otpSentAt = 0;
+var otpCountdownTimer = null;
+var OTP_RESEND_SECONDS = 30;
+var TOKEN_KEY = 'ddhMealToken';
+
+function readStoredToken() {
+  try {
+    if (window.name && window.name.indexOf('ddhMealToken:') === 0) {
+      return window.name.slice('ddhMealToken:'.length);
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeStoredToken(tok) {
+  try {
+    if (tok) {
+      window.name = 'ddhMealToken:' + tok;
+    } else if (window.name && window.name.indexOf('ddhMealToken:') === 0) {
+      window.name = '';
+    }
+  } catch (e) {}
+}
+
+function loadDashboard() {
+  google.script.run
+    .withSuccessHandler(onDataLoaded)
+    .withFailureHandler(onLoadError)
+    .getDashboardData(authToken);
+}
+
+function clearToken() {
+  authToken = null;
+  writeStoredToken('');
+}
+
+function showLoginScreen() {
+  document.getElementById('loading').classList.add('hidden');
+  document.getElementById('loadError').classList.add('hidden');
+  document.getElementById('managerView').classList.add('hidden');
+  document.getElementById('memberView').classList.add('hidden');
+  document.getElementById('userInfo').innerHTML = '';
+  var el = document.getElementById('loginScreen');
+  el.classList.remove('hidden');
+  el.innerHTML = loginFormHtml();
+  var focusEl = document.getElementById('loginEmail') || document.getElementById('loginOtp');
+  if (focusEl) focusEl.focus();
+}
+
+function loginFormHtml() {
+  if (!pendingLoginEmail) {
+    return '<div class="nr-login-card"><h2>Sign in</h2>' +
+      '<p class="hint">Enter the email your Manager added you with. We will email you a 6-digit code.</p>' +
+      '<form id="loginEmailForm" class="nr-form">' +
+      field('Email Address', 'loginEmail', 'email', { placeholder: 'name@example.com', required: true }) +
+      '<button type="submit" style="width:100%;">Send Login Code</button></form>' +
+      '<div id="loginStatus" class="status-msg"></div></div>' +
+      '<p class="nr-login-footnote">Only members added by your Manager can sign in.</p>';
+  }
+  return '<div class="nr-login-card"><h2>Enter verification code</h2>' +
+    '<p class="hint">We emailed a 6-digit code to <strong>' + esc(pendingLoginEmail) + '</strong>. It expires in 10 minutes.</p>' +
+    '<form id="loginOtpForm" class="nr-form">' +
+    field('6-Digit Code', 'loginOtp', 'text', { placeholder: '123456', required: true }) +
+    '<div style="display:flex; gap:8px; width:100%;">' +
+    '<button type="submit" style="flex:1;">Verify and Sign In</button>' +
+    '<button type="button" class="secondary" data-act="login-back">Back</button>' +
+    '</div></form>' +
+    '<div id="resendArea" class="hint" style="margin-top:12px;"></div>' +
+    '<div id="loginStatus" class="status-msg"></div></div>' +
+    '<p class="nr-login-footnote">Only members added by your Manager can sign in.</p>';
+}
+
+function updateResendArea() {
+  var el = document.getElementById('resendArea');
+  if (!el) {
+    clearInterval(otpCountdownTimer);
+    return;
+  }
+  var remaining = OTP_RESEND_SECONDS - Math.floor((Date.now() - otpSentAt) / 1000);
+  if (remaining > 0) {
+    el.innerText = 'Resend available in ' + remaining + 's';
+  } else {
+    clearInterval(otpCountdownTimer);
+    el.innerHTML = '<button type="button" class="secondary btn-sm" style="width:100%;" data-act="resend-otp">Resend Code</button>';
+  }
+}
+
+function startResendCountdown() {
+  otpSentAt = Date.now();
+  clearInterval(otpCountdownTimer);
+  updateResendArea();
+  otpCountdownTimer = setInterval(updateResendArea, 1000);
+}
+
+function errText(err) {
+  if (!err) return 'Unknown error';
+  var msg = typeof err === 'string' ? err : String(err.message || err);
+  if (msg.toLowerCase().indexOf('error:') === 0) {
+    msg = msg.slice(6).trim();
+  }
+  return msg;
+}
+
+
+
+function esc(s) {
+  var lt = String.fromCharCode(60);
+  var gt = String.fromCharCode(62);
+  var dq = String.fromCharCode(34);
+  var sq = String.fromCharCode(39);
+  var amp = String.fromCharCode(38);
+  return String(s === null || s === undefined ? '' : s)
+    .split(amp).join(amp + 'amp;')
+    .split(lt).join(amp + 'lt;')
+    .split(gt).join(amp + 'gt;')
+    .split(dq).join(amp + 'quot;')
+    .split(sq).join(amp + '#39;');
+}
+
+
+
+
+function fmtNum(v) {
+  var n = Number(v) || 0;
+  var isWhole = n % 1 === 0;
+  var parts = n.toFixed(isWhole ? 0 : 2).split('.');
+  parts[0] = Number(parts[0]).toLocaleString('en-US');
+  return parts.join('.');
+}
+
+function fmtDue(v) {
+  var r = Math.round(Number(v) || 0);
+  var cls = r >= 0 ? 'due-positive' : 'due-negative';
+  var label = r >= 0 ? 'Balance +' + fmtNum(r) : 'Due ' + fmtNum(Math.abs(r));
+  return '<span class="' + cls + '">' + label + '</span>';
+}
+
+function fmtRate(v) {
+  return fmtNum(Math.round(Number(v) || 0));
+}
+
+function todayStr() {
+  var d = new Date();
+  return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+}
+
+function showToast(msg, kind) {
+  var el = document.getElementById('toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast';
+    document.body.appendChild(el);
+  }
+  el.className = 'toast show ' + (kind || 'ok');
+  el.innerText = msg;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(function () {
+    el.className = 'toast';
+  }, kind === 'error' ? 6000 : 2600);
+}
+
+function setStatus(el, text, cls) {
+  if (!el) return;
+  el.innerText = text;
+  el.className = 'status-msg' + (cls ? ' ' + cls : '');
+}
+
+function ids(list) {
+  var out = {};
+  list.forEach(function (id) {
+    var el = document.getElementById(id);
+    out[id] = el ? el.value : '';
+  });
+  return out;
+}
+
+function failLoad(msg) {
+  if (hasRendered) {
+    showToast(msg, 'error');
+    return;
+  }
+  document.getElementById('loading').classList.add('hidden');
+  var errEl = document.getElementById('loadError');
+  errEl.classList.remove('hidden');
+  errEl.innerText = msg;
+}
+
+function onLoadError(err) {
+  failLoad('Error: ' + errText(err));
+}
+
+function onDataLoaded(data) {
+  if (!data) {
+    failLoad('Error: Server returned no data.');
+    return;
+  }
+  if (data.error) {
+    failLoad('Server error: ' + data.error);
+    return;
+  }
+
+  currentData = data;
+  openMemberMenu = null;
+  document.getElementById('loading').classList.add('hidden');
+  document.getElementById('loadError').classList.add('hidden');
+  document.getElementById('loginScreen').classList.add('hidden');
+  document.getElementById('userInfo').innerHTML =
+    '<span class="nr-user-badge">' + esc(data.user.name ? data.user.name + ' (' + data.user.role + ')' : data.user.email) + '</span>' +
+    '<button type="button" class="secondary btn-sm" data-act="logout">Log out</button>';
+
+  if (data.user.role === 'unknown') {
+    clearToken();
+    showLoginScreen();
+    return;
+  }
+
+  if (data.user.role === 'manager') {
+    var view = document.getElementById('managerView');
+    view.classList.remove('hidden');
+    view.innerHTML = buildManagerView(data);
+    applyManagerMode();
+    applyMgrTab();
+  } else {
+    var mview = document.getElementById('memberView');
+    mview.classList.remove('hidden');
+    mview.innerHTML =
+      '<div class="nr-page-header"><div><h2 class="nr-page-title">My Meal and Account Status</h2>' +
+      '<div class="nr-month-pill">' + esc(data.currentMonth) + '</div></div></div>' +
+      personalStatusHtml(data, 'my');
+  }
+
+  hasRendered = true;
+  if (pendingScrollY !== null) {
+    window.scrollTo(0, pendingScrollY);
+    pendingScrollY = null;
+  }
+}
+
+function reload() {
+  pendingScrollY = window.pageYOffset || document.documentElement.scrollTop || 0;
+  google.script.run
+    .withSuccessHandler(onDataLoaded)
+    .withFailureHandler(onLoadError)
+    .getDashboardData(authToken);
+}
+
+function applyManagerMode() {
+  var tools = document.getElementById('managerToolsView');
+  var status = document.getElementById('managerMyStatusView');
+  if (!tools || !status) return;
+  tools.classList.toggle('hidden', managerMode !== 'tools');
+  status.classList.toggle('hidden', managerMode !== 'status');
+}
+
+function applyMgrTab() {
+  ['overview', 'entries', 'history', 'admin'].forEach(function (tab) {
+    var pane = document.getElementById('mgrPane_' + tab);
+    if (pane) pane.classList.toggle('hidden', activeMgrTab !== tab);
+  });
+  var btns = document.querySelectorAll('.nr-tab-btn[data-tab]');
+  btns.forEach(function (b) {
+    b.classList.toggle('active', b.getAttribute('data-tab') === activeMgrTab);
+  });
+}
+
+function optionList(names) {
+  return names.map(function (n) {
+    return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
+  }).join('');
+}
+
+function field(label, id, type, opts) {
+  opts = opts || {};
+  var attrs = '';
+  if (opts.value !== undefined && opts.value !== null) attrs += ' value="' + esc(opts.value) + '"';
+  if (opts.placeholder) attrs += ' placeholder="' + esc(opts.placeholder) + '"';
+  if (opts.required) attrs += ' required';
+  if (type === 'number') {
+    attrs += ' step="any" inputmode="decimal"';
+    if (opts.min !== undefined) attrs += ' min="' + opts.min + '"';
+  }
+  return '<div class="nr-field"><label for="' + id + '">' + label + '</label><input type="' + type + '" id="' + id + '"' + attrs + '></div>';
+}
+
+function selectField(label, id, optionsHtml) {
+  return '<div class="nr-field"><label for="' + id + '">' + label + '</label><select id="' + id + '">' + optionsHtml + '</select></div>';
+}
+
+function emptyRow(cols) {
+  return '<tr><td colspan="' + cols + '" class="muted">No entries yet</td></tr>';
+}
+
+function summaryBlock(overall) {
+  return '<div class="nr-summary-grid">' +
+    '<div class="nr-summary-item"><div class="label">Total Bazar</div><div class="value">' + fmtNum(overall.totalBazar) + '</div></div>' +
+    '<div class="nr-summary-item"><div class="label">Total Meal</div><div class="value">' + fmtNum(overall.totalMeal) + '</div></div>' +
+    '<div class="nr-summary-item"><div class="label">Meal Rate</div><div class="value">' + fmtRate(overall.mealRate) + '</div></div>' +
+    '<div class="nr-summary-item"><div class="label">Cash In Hand</div><div class="value">' + fmtNum(overall.cashInHand) + '</div></div>' +
+    '</div>';
+}
+
+function historyBlock(archivedOptions, prefix) {
+  return '<div class="nr-card"><h2>Past Months</h2>' +
+    '<div class="nr-full-action-row" style="margin-top:0;">' +
+    '<div class="nr-field"><select id="' + prefix + 'HistoryMonth">' +
+    '<option value="">-- Select a past month --</option>' + archivedOptions + '</select></div>' +
+    '<button type="button" class="secondary" data-act="load-history" data-prefix="' + prefix + '">Load</button>' +
+    '</div>' +
+    '<div id="' + prefix + 'HistoryResult" style="margin-top:14px;"></div></div>';
+}
+
+function fmtMeal(v) {
+  return String(Math.round((Number(v) || 0) * 100) / 100);
+}
+
+function findMealEntry(data, date, member) {
+  var list = (data && data.recentMeals) || [];
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].date === date && list[i].member === member) return list[i];
+  }
+  return null;
+}
+
+function captureDraftValues() {
+  mealState.draft.members.forEach(function (name, i) {
+    var b = document.getElementById('draftB' + i);
+    if (!b) return;
+    mealState.draft.values[name] = {
+      breakfast: b.value,
+      lunch: (document.getElementById('draftL' + i) || {}).value,
+      dinner: (document.getElementById('draftD' + i) || {}).value,
+      guest: (document.getElementById('draftG' + i) || {}).value
+    };
+  });
+}
+
+function mealPanelHtml(data) {
+  if (!data.members.length) {
+    return '<p class="hint">No active members yet. Add members under Admin and Settings.</p>';
+  }
+  if (mealState.member && data.members.indexOf(mealState.member) === -1) {
+    mealState.member = null;
+  }
+  mealState.draft.members = mealState.draft.members.filter(function (n) {
+    return data.members.indexOf(n) !== -1;
+  });
+
+  var date = mealState.date;
+  var total = data.members.length;
+  var doneCount = 0;
+
+  var chips = data.members.map(function (name) {
+    var entry = date ? findMealEntry(data, date, name) : null;
+    if (entry) doneCount++;
+    var inDraft = mealState.draft.members.indexOf(name) !== -1;
+    var cls = 'chip' + (entry ? ' done' : '') + (mealState.member === name ? ' active' : '') + (inDraft ? ' selected' : '');
+    return '<button type="button" class="' + cls + '" data-act="pick-member" data-member="' + esc(name) + '">' + esc(name) + '</button>';
+  }).join('');
+
+  var progress = !date
+    ? 'Select a date to start.'
+    : (doneCount === total
+        ? 'All ' + total + ' members entered for ' + esc(date)
+        : 'Entered ' + doneCount + ' of ' + total + ' members for ' + esc(date));
+  var progressCls = 'nr-meal-progress' + (date && doneCount === total ? ' all-done' : '');
+
+  var sections = '';
+
+  if (date && mealState.member) {
+    var existing = findMealEntry(data, date, mealState.member);
+    var val = function (k) {
+      return existing ? existing[k] : 0;
+    };
+    sections += '<form id="mealForm" class="nr-draft-row">' +
+      '<div class="nr-draft-row-head"><span>' + esc(mealState.member) + ' - ' + esc(date) +
+      (existing ? '<span class="nr-badge">Saved</span>' : '') + '</span></div>' +
+      '<div class="nr-draft-fields" style="margin-bottom:12px;">' +
+      field('Breakfast', 'mBreakfast', 'number', { value: val('breakfast'), min: 0 }) +
+      field('Lunch', 'mLunch', 'number', { value: val('lunch'), min: 0 }) +
+      field('Dinner', 'mDinner', 'number', { value: val('dinner'), min: 0 }) +
+      field('Guest Meal', 'mGuest', 'number', { value: val('guest'), min: 0 }) +
+      '</div>' +
+      '<div style="display:flex; gap:8px; flex-wrap:wrap;">' +
+      (existing
+        ? '<button type="submit">Update Meal</button> <button type="button" class="danger" data-act="delete-meal">Delete Entry</button>'
+        : '<button type="submit">Save Meal</button>') +
+      '</div></form>';
+  }
+
+  if (date && mealState.draft.members.length > 0) {
+    var rows = mealState.draft.members.map(function (name, i) {
+      var v = mealState.draft.values[name] || {};
+      return '<div class="nr-draft-row" data-member="' + esc(name) + '">' +
+        '<div class="nr-draft-row-head"><span>' + esc(name) + '</span>' +
+        '<button type="button" class="secondary btn-sm" data-act="unpick-member" data-member="' + esc(name) + '">Remove</button></div>' +
+        '<div class="nr-draft-fields">' +
+        field('Breakfast', 'draftB' + i, 'number', { value: v.breakfast || 0, min: 0 }) +
+        field('Lunch', 'draftL' + i, 'number', { value: v.lunch || 0, min: 0 }) +
+        field('Dinner', 'draftD' + i, 'number', { value: v.dinner || 0, min: 0 }) +
+        field('Guest Meal', 'draftG' + i, 'number', { value: v.guest || 0, min: 0 }) +
+        '</div></div>';
+    }).join('');
+    sections += '<form id="mealBatchForm">' +
+      '<div class="nr-draft-rows">' + rows + '</div>' +
+      '<button type="submit">Save All (' + mealState.draft.members.length + ')</button>' +
+      '</form>';
+  }
+
+  return '<div class="' + progressCls + '">' + progress + '</div>' +
+    '<div class="nr-chips">' + chips + '</div>' + sections;
+}
+
+function refreshMealPanel() {
+  var el = document.getElementById('mealPanel');
+  if (el && currentData) el.innerHTML = mealPanelHtml(currentData);
+}
+
+function mealMatrixHtml(data) {
+  var entries = data.recentMeals || [];
+  var cols = data.members.slice();
+  entries.forEach(function (e) {
+    if (cols.indexOf(e.member) === -1) cols.push(e.member);
+  });
+
+  var byDate = {};
+  entries.forEach(function (e) {
+    byDate[e.date] = byDate[e.date] || {};
+    byDate[e.date][e.member] = (Number(e.breakfast) || 0) + (Number(e.lunch) || 0) +
+      (Number(e.dinner) || 0) + (Number(e.guest) || 0);
+  });
+  var dates = Object.keys(byDate).sort().reverse();
+
+  var head = '<tr><th>SL</th><th>Date</th>' +
+    cols.map(function (n) { return '<th>' + esc(n) + '</th>'; }).join('') + '</tr>';
+  var body = dates.map(function (d, i) {
+    return '<tr><td>' + (i + 1) + '</td><td>' + esc(d) + '</td>' + cols.map(function (n) {
+      var v = byDate[d][n];
+      return v === undefined ? '<td class="muted">-</td>' : '<td>' + fmtMeal(v) + '</td>';
+    }).join('') + '</tr>';
+  }).join('');
+
+  return '<div class="nr-card"><h2>Recent Meal Entries</h2><div class="nr-table-wrap"><table>' +
+    head + (body || emptyRow(cols.length + 2)) + '</table></div></div>';
+}
+
+function memberDirectoryHtml(data) {
+  var list = data.allMembers || data.members.map(function (name) {
+    return { name: name, email: '', role: 'Member', status: 'Active' };
+  });
+
+  if (!list.length) return '<p class="hint">No members added yet.</p>';
+
+  var rowsHtml = list.map(function (m) {
+    var isInactive = String(m.status || 'Active').toLowerCase() === 'inactive';
+    var isMgr = String(m.role || '').toLowerCase() === 'manager';
+    var statusPill = isInactive
+      ? '<span class="nr-status-pill nr-status-inactive">Inactive</span>'
+      : '<span class="nr-status-pill nr-status-active">Active</span>';
+    var rolePill = isMgr ? '<span class="nr-status-pill nr-status-manager">Manager</span>' : '';
+
+    return '<div class="nr-member-row">' +
+      '<div class="nr-member-meta">' +
+      '<div class="nr-member-name-line">' + esc(m.name) + ' ' + rolePill + ' ' + statusPill + '</div>' +
+      (m.email ? '<div class="nr-member-email">' + esc(m.email) + '</div>' : '') +
+      '</div>' +
+      '<div class="nr-menu-wrap">' +
+      '<button type="button" class="nr-three-dot-btn" data-act="toggle-member-menu" data-member="' + esc(m.name) + '">...</button>' +
+      '<div class="nr-dropdown-menu hidden" id="memberMenu_' + esc(m.name) + '">' +
+      '<button type="button" class="nr-dropdown-item" data-act="member-edit" data-member="' + esc(m.name) + '" data-email="' + esc(m.email || '') + '">Edit</button>' +
+      '<button type="button" class="nr-dropdown-item" data-act="member-active" data-member="' + esc(m.name) + '" data-email="' + esc(m.email || '') + '">Active</button>' +
+      '<button type="button" class="nr-dropdown-item" data-act="member-inactive" data-member="' + esc(m.name) + '">Inactive</button>' +
+      '<button type="button" class="nr-dropdown-item danger-item" data-act="member-delete" data-member="' + esc(m.name) + '">Delete</button>' +
+      '</div></div></div>';
+  }).join('');
+
+  return '<div class="nr-member-list">' + rowsHtml + '</div>';
+}
+
+function buildManagerView(data) {
+  mealState.date = mealState.date || todayStr();
+  var memberOptions = optionList(data.members);
+  var optionalMember = '<option value="">-- none --</option>' + memberOptions;
+
+  var summaryRows = data.memberSummaries.map(function (s) {
+    return '<tr><td><strong>' + esc(s.name) + '</strong></td><td>' + fmtNum(s.totalMeal) + '</td><td>' + fmtNum(s.totalDeposit) +
+      '</td><td>' + fmtNum(s.grossMeal) + '</td><td>' + fmtDue(s.due) + '</td></tr>';
+  }).join('');
+
+  var a = data.currentAssignment;
+  var assignedText = a.member1
+    ? esc(a.member1) + (a.member2 ? ' and ' + esc(a.member2) : '') + (a.date ? ' on ' + esc(a.date) : '')
+    : 'Not assigned yet';
+
+  var archivedOptions = optionList(data.archivedMonths);
+
+  var tools = '<div class="nr-page-header"><div>' +
+    '<h2 class="nr-page-title">Manager Console</h2>' +
+    '<div class="nr-month-pill">' + esc(data.currentMonth) + '</div></div>' +
+    '<button type="button" class="secondary" data-act="view-status">View My Status</button></div>' +
+
+    '<div class="nr-tabs">' +
+    '<button type="button" class="nr-tab-btn" data-tab="overview">Overview and Status</button>' +
+    '<button type="button" class="nr-tab-btn" data-tab="entries">Daily Entries</button>' +
+    '<button type="button" class="nr-tab-btn" data-tab="history">Logs and Archive</button>' +
+    '<button type="button" class="nr-tab-btn" data-tab="admin">Admin and Settings</button>' +
+    '</div>' +
+
+    '<div id="mgrPane_overview">' +
+    summaryBlock(data.overallSummary) +
+    '<div class="nr-assigned-box"><span><strong>Next Bazar Assigned:</strong> ' + assignedText + '</span>' +
+    '<button type="button" class="secondary btn-sm" data-switch-tab="entries">Update Assignment</button></div>' +
+    '<div class="nr-card"><h2>Per Member Status</h2><div class="nr-table-wrap"><table>' +
+    '<tr><th>Name</th><th>Total Meal</th><th>Total Deposit</th><th>Gross Meal</th><th>Balance / Due</th></tr>' +
+    (summaryRows || emptyRow(5)) + '</table></div></div></div>' +
+
+    '<div id="mgrPane_entries" class="hidden">' +
+    '<div class="nr-card"><h2><span>Add Meal Entry</span><span style="width:170px;">' +
+    '<input type="date" id="mDate" value="' + esc(mealState.date) + '"></span></h2>' +
+    '<div id="mealPanel">' + mealPanelHtml(data) + '</div>' +
+    '<div id="mealStatus" class="status-msg"></div></div>' +
+
+    '<div class="nr-two-col">' +
+    '<div class="nr-card"><h2>Add Bazar Entry</h2><form id="bazarForm" class="nr-form">' +
+    field('Date', 'bDate', 'date', { value: formMemory.bDate || todayStr(), required: true }) +
+    field('Amount', 'bAmount', 'number', { required: true, min: 0 }) +
+    selectField('Member 1', 'bMember1', memberOptions) +
+    selectField('Member 2 (optional)', 'bMember2', optionalMember) +
+    '<button type="submit">Save Bazar</button></form><div id="bazarStatus" class="status-msg"></div></div>' +
+
+    '<div class="nr-card"><h2>Add Deposit</h2><form id="depositForm" class="nr-form">' +
+    field('Date', 'dDate', 'date', { value: formMemory.dDate || todayStr(), required: true }) +
+    selectField('Member', 'dMember', memberOptions) +
+    field('Amount', 'dAmount', 'number', { required: true, min: 0 }) +
+    '<button type="submit">Save Deposit</button></form><div id="depositStatus" class="status-msg"></div></div></div>' +
+
+    '<div class="nr-card"><h2>Next Bazar Assignment</h2>' +
+    '<p class="hint" style="margin-bottom:12px;">Currently assigned: <strong>' + assignedText + '</strong></p>' +
+    '<form id="assignForm" class="nr-form">' +
+    selectField('Member 1', 'aMember1', memberOptions) +
+    selectField('Member 2 (optional)', 'aMember2', optionalMember) +
+    field('Date (optional)', 'aDate', 'date') +
+    '<button type="submit">Assign and Email</button></form><div id="assignStatus" class="status-msg"></div></div></div>' +
+
+    '<div id="mgrPane_history" class="hidden">' +
+    mealMatrixHtml(data) +
+    '<div class="nr-two-col">' +
+    recentBazarBlock(data.recentBazar) +
+    recentDepositsBlock(data.recentDeposits) +
+    '</div>' +
+    historyBlock(archivedOptions, 'mgr') +
+    '</div>' +
+
+    '<div id="mgrPane_admin" class="hidden">' +
+    '<div class="nr-card"><h2>Manual Actions</h2><div class="nr-action-row">' +
+    '<button type="button" class="secondary" data-act="send-weekly">Send Weekly Status Email Now</button>' +
+    '<button type="button" class="secondary" data-act="check-low">Check Low Balance Alerts Now</button>' +
+    '<button type="button" class="secondary" data-act="send-summary">Send Month End Summary Now</button>' +
+    '</div><div id="manualStatus" class="status-msg"></div></div>' +
+
+    '<div class="nr-two-col">' +
+    '<div class="nr-card"><h2>Add a Member</h2><form id="addMemberForm" class="nr-form">' +
+    field('Name', 'newName', 'text', { placeholder: 'Full name', required: true }) +
+    field('Email', 'newEmail', 'email', { placeholder: 'name@example.com', required: true }) +
+    '<button type="submit">Add Member</button></form><div id="memberStatus" class="status-msg"></div></div>' +
+    '<div class="nr-card"><h2>Members Directory</h2>' + memberDirectoryHtml(data) + '</div></div>' +
+
+    '<div class="nr-card card-danger"><h2>Clear Month</h2>' +
+    '<p class="hint">Archives totals for <strong>' + esc(data.currentMonth) + '</strong> and clears current entries.</p>' +
+    '<div class="nr-full-action-row">' +
+    field('Next Month Label (optional)', 'nextMonthLabel', 'text', { placeholder: 'e.g. December 2026' }) +
+    '<button type="button" class="danger" data-act="clear-month">Clear ' + esc(data.currentMonth) + '</button>' +
+    '</div><div id="clearStatus" class="status-msg"></div></div></div>';
+
+  var status = '<div class="nr-page-header"><div>' +
+    '<h2 class="nr-page-title">My Meal and Account Status</h2>' +
+    '<div class="nr-month-pill">' + esc(data.currentMonth) + '</div></div>' +
+    '<button type="button" data-act="view-manager">View as Manager</button></div>' +
+    personalStatusHtml(data, 'my');
+
+  return '<div id="managerToolsView">' + tools + '</div><div id="managerMyStatusView">' + status + '</div>';
+}
+
+function recentBazarBlock(rows) {
+  var body = rows.map(function (r) {
+    return '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.member1) + (r.member2 ? ' and ' + esc(r.member2) : '') +
+      '</td><td>' + fmtNum(r.amount) + '</td><td style="text-align:right;">' +
+      '<button type="button" class="secondary btn-sm" data-act="edit-bazar" data-row="' + r.row + '" data-date="' + esc(r.date) +
+      '" data-m1="' + esc(r.member1) + '" data-m2="' + esc(r.member2 || '') + '" data-amount="' + r.amount + '">Edit</button> ' +
+      '<button type="button" class="danger btn-sm" data-act="delete-entry" data-fn="deleteBazarEntry" data-row="' + r.row + '">Delete</button></td></tr>';
+  }).join('');
+  return '<div class="nr-card"><h2>Recent Bazar Entries</h2><div class="nr-table-wrap"><table>' +
+    '<tr><th>Date</th><th>Member(s)</th><th>Amount</th><th></th></tr>' + (body || emptyRow(4)) + '</table></div></div>';
+}
+
+function recentDepositsBlock(rows) {
+  var body = rows.map(function (r) {
+    return '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.member) + '</td><td>' + fmtNum(r.amount) + '</td><td style="text-align:right;">' +
+      '<button type="button" class="secondary btn-sm" data-act="edit-deposit" data-row="' + r.row + '" data-date="' + esc(r.date) +
+      '" data-member="' + esc(r.member) + '" data-amount="' + r.amount + '">Edit</button> ' +
+      '<button type="button" class="danger btn-sm" data-act="delete-entry" data-fn="deleteDepositEntry" data-row="' + r.row + '">Delete</button></td></tr>';
+  }).join('');
+  return '<div class="nr-card"><h2>Recent Deposits</h2><div class="nr-table-wrap"><table>' +
+    '<tr><th>Date</th><th>Member</th><th>Amount</th><th></th></tr>' + (body || emptyRow(4)) + '</table></div></div>';
+}
+
+function personalStatusHtml(data, prefix) {
+  var s = data.mySummary;
+  var mealRows = data.myMealHistory.map(function (r) {
+    return '<tr><td>' + esc(r.date) + '</td><td>' + r.breakfast + '</td><td>' + r.lunch + '</td><td>' +
+      r.dinner + '</td><td>' + r.guest + '</td><td><strong>' + r.dailyTotal + '</strong></td></tr>';
+  }).join('');
+
+  var depositRows = data.myDepositHistory.map(function (r) {
+    return '<tr><td>' + esc(r.date) + '</td><td><strong>' + fmtNum(r.amount) + '</strong></td></tr>';
+  }).join('');
+
+  var bazarRows = data.myBazarHistory.map(function (r) {
+    return '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.partner || '-') + '</td><td><strong>' + fmtNum(r.amount) + '</strong></td></tr>';
+  }).join('');
+
+  return summaryBlock(data.overallSummary) +
+    '<div class="nr-card"><h2>My Summary - ' + esc(data.currentMonth) + '</h2>' +
+    '<div class="nr-summary-grid" style="margin-bottom:0;">' +
+    '<div class="nr-summary-item"><div class="label">Total Meal</div><div class="value">' + fmtNum(s.totalMeal) + '</div></div>' +
+    '<div class="nr-summary-item"><div class="label">Total Deposit</div><div class="value">' + fmtNum(s.totalDeposit) + '</div></div>' +
+    '<div class="nr-summary-item"><div class="label">Gross Meal Cost</div><div class="value">' + fmtNum(s.grossMeal) + '</div></div>' +
+    '<div class="nr-summary-item"><div class="label">Balance / Due</div><div class="value" style="font-size:18px;">' + fmtDue(s.due) + '</div></div>' +
+    '</div></div>' +
+    '<div class="nr-card"><h2>My Daily Meals</h2><div class="nr-table-wrap"><table>' +
+    '<tr><th>Date</th><th>Breakfast</th><th>Lunch</th><th>Dinner</th><th>Guest</th><th>Daily Total</th></tr>' +
+    (mealRows || emptyRow(6)) + '</table></div></div>' +
+    '<div class="nr-two-col">' +
+    '<div class="nr-card"><h2>My Deposit History</h2><div class="nr-table-wrap"><table>' +
+    '<tr><th>Date</th><th>Amount</th></tr>' + (depositRows || emptyRow(2)) + '</table></div></div>' +
+    '<div class="nr-card"><h2>My Bazar History</h2><div class="nr-table-wrap"><table>' +
+    '<tr><th>Date</th><th>Went With</th><th>Amount</th></tr>' + (bazarRows || emptyRow(3)) + '</table></div></div>' +
+    '</div>' +
+    historyBlock(optionList(data.archivedMonths), prefix);
+}
+
+function loadHistory(prefix) {
+  var month = document.getElementById(prefix + 'HistoryMonth').value;
+  var out = document.getElementById(prefix + 'HistoryResult');
+  if (!month) return;
+  out.innerText = 'Loading...';
+  google.script.run
+    .withSuccessHandler(function (rows) {
+      var html = '<div class="nr-table-wrap"><table><tr><th>Name</th><th>Total Meal</th><th>Meal Rate</th><th>Total Deposit</th><th>Gross Meal</th><th>Balance / Due</th></tr>';
+      rows.forEach(function (r) {
+        html += '<tr><td><strong>' + esc(r.name) + '</strong></td><td>' + fmtNum(r.totalMeal) + '</td><td>' + fmtRate(r.mealRate) +
+          '</td><td>' + fmtNum(r.totalDeposit) + '</td><td>' + fmtNum(r.grossMeal) + '</td><td>' + fmtDue(r.due) + '</td></tr>';
+      });
+      out.innerHTML = html + '</table></div>';
+    })
+    .withFailureHandler(function (err) {
+      out.innerText = 'Error: ' + errText(err);
+    })
+    .getMyArchivedMonth(authToken, month, prefix === 'my');
+}
+
+function serverCall(fnName, args, onOk, onFail) {
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (!res) {
+        onFail('No response from server.');
+        return;
+      }
+      if (res.ok) {
+        onOk(res.result);
+      } else {
+        onFail(res.error || 'Unknown error');
+      }
+    })
+    .withFailureHandler(function (err) {
+      onFail(errText(err));
+    })
+    .callServer(authToken, fnName, args);
+}
+
+function submitAction(fnName, args, statusId, okMsg, refresh, afterOk) {
+  if (busy) return;
+  busy = true;
+  var statusEl = statusId ? document.getElementById(statusId) : null;
+  setStatus(statusEl, 'Working...', '');
+  serverCall(fnName, args, function () {
+    busy = false;
+    setStatus(statusEl, '', '');
+    showToast(okMsg || 'Done', 'ok');
+    if (afterOk) afterOk();
+    if (refresh !== false) reload();
+  }, function (msg) {
+    busy = false;
+    setStatus(statusEl, 'Error: ' + msg, 'error');
+    showToast('Error: ' + msg, 'error');
+  });
+}
+
+function closeAllMemberMenus() {
+  document.querySelectorAll('.nr-dropdown-menu').forEach(function (el) {
+    el.classList.add('hidden');
+  });
+  openMemberMenu = null;
+}
+
+document.addEventListener('submit', function (e) {
+  e.preventDefault();
+  var id = e.target && e.target.id;
+  var v;
+
+  if (id === 'loginEmailForm') {
+    var email = document.getElementById('loginEmail').value.trim();
+    if (!email) return;
+    var st = document.getElementById('loginStatus');
+    setStatus(st, 'Sending code...', '');
+    google.script.run
+      .withSuccessHandler(function () {
+        pendingLoginEmail = email;
+        showLoginScreen();
+        startResendCountdown();
+        showToast('Code sent to ' + email, 'ok');
+      })
+      .withFailureHandler(function (err) {
+        setStatus(st, 'Error: ' + errText(err), 'error');
+      })
+      .requestLoginOtp(email);
+    return;
+  }
+
+  if (id === 'loginOtpForm') {
+    var code = document.getElementById('loginOtp').value.trim();
+    if (!code) return;
+    var st2 = document.getElementById('loginStatus');
+    setStatus(st2, 'Verifying...', '');
+    google.script.run
+      .withSuccessHandler(function (res) {
+        authToken = res.token;
+        writeStoredToken(authToken);
+        pendingLoginEmail = '';
+        document.getElementById('loginScreen').classList.add('hidden');
+        document.getElementById('loading').classList.remove('hidden');
+        loadDashboard();
+      })
+      .withFailureHandler(function (err) {
+        setStatus(st2, 'Error: ' + errText(err), 'error');
+      })
+      .verifyLoginOtp(pendingLoginEmail, code);
+    return;
+  }
+
+  if (id === 'mealForm') {
+    v = ids(['mDate', 'mBreakfast', 'mLunch', 'mDinner', 'mGuest']);
+    var who = mealState.member;
+    if (!v.mDate || !who) return;
+    var editing = !!findMealEntry(currentData, v.mDate, who);
+    submitAction(
+      editing ? 'updateMealEntryByKey' : 'addMealEntry',
+      [v.mDate, who, v.mBreakfast, v.mLunch, v.mDinner, v.mGuest],
+      'mealStatus',
+      who + (editing ? ' updated' : ' saved'),
+      true,
+      function () {
+        mealState.member = null;
+      }
+    );
+  } else if (id === 'mealBatchForm') {
+    captureDraftValues();
+    var names = mealState.draft.members.slice();
+    if (!names.length) return;
+    var entries = names.map(function (name) {
+      var vv = mealState.draft.values[name] || {};
+      return { member: name, breakfast: vv.breakfast || 0, lunch: vv.lunch || 0, dinner: vv.dinner || 0, guestMeal: vv.guest || 0 };
+    });
+    submitAction(
+      'addMealEntriesBatch',
+      [mealState.date, entries],
+      'mealStatus',
+      entries.length + ' saved',
+      true,
+      function () {
+        mealState.draft.members = [];
+        mealState.draft.values = {};
+      }
+    );
+  } else if (id === 'bazarForm') {
+    v = ids(['bDate', 'bMember1', 'bMember2', 'bAmount']);
+    formMemory.bDate = v.bDate;
+    submitAction('addBazarEntry', [v.bDate, v.bMember1, v.bMember2, v.bAmount], 'bazarStatus', 'Bazar entry saved');
+  } else if (id === 'depositForm') {
+    v = ids(['dDate', 'dMember', 'dAmount']);
+    formMemory.dDate = v.dDate;
+    submitAction('addDeposit', [v.dDate, v.dMember, v.dAmount], 'depositStatus', 'Deposit saved');
+  } else if (id === 'assignForm') {
+    v = ids(['aMember1', 'aMember2', 'aDate']);
+    submitAction('assignNextBazar', [v.aMember1, v.aMember2, v.aDate], 'assignStatus', 'Bazar assigned');
+  } else if (id === 'addMemberForm') {
+    v = ids(['newName', 'newEmail']);
+    submitAction('addMember', [v.newName, v.newEmail], 'memberStatus', 'Member added');
+  }
+});
+
+document.addEventListener('change', function (e) {
+  if (e.target && e.target.id === 'mDate') {
+    mealState.date = e.target.value;
+    mealState.member = null;
+    mealState.draft = { members: [], values: {} };
+    setStatus(document.getElementById('mealStatus'), '', '');
+    refreshMealPanel();
+  }
+});
+
+document.addEventListener('click', function (e) {
+  var tabBtn = e.target && e.target.closest ? e.target.closest('.nr-tab-btn[data-tab]') : null;
+  if (tabBtn) {
+    activeMgrTab = tabBtn.getAttribute('data-tab');
+    applyMgrTab();
+    return;
+  }
+
+  var switchTabBtn = e.target && e.target.closest ? e.target.closest('[data-switch-tab]') : null;
+  if (switchTabBtn) {
+    activeMgrTab = switchTabBtn.getAttribute('data-switch-tab');
+    applyMgrTab();
+    window.scrollTo(0, 0);
+    return;
+  }
+
+  var t = e.target && e.target.closest ? e.target.closest('button[data-act]') : null;
+  if (!t) {
+    closeAllMemberMenus();
+    return;
+  }
+
+  var act = t.getAttribute('data-act');
+  var g = function (name) {
+    return t.getAttribute('data-' + name);
+  };
+
+  if (act === 'toggle-member-menu') {
+    e.stopPropagation();
+    var mName = g('member');
+    var targetMenu = document.getElementById('memberMenu_' + mName);
+    var wasHidden = targetMenu && targetMenu.classList.contains('hidden');
+    closeAllMemberMenus();
+    if (targetMenu && wasHidden) {
+      targetMenu.classList.remove('hidden');
+      openMemberMenu = mName;
+    }
+    return;
+  }
+
+  closeAllMemberMenus();
+
+  if (act === 'member-edit') {
+    var curName = g('member');
+    var curEmail = g('email');
+    var newName = prompt('Member name:', curName);
+    if (newName === null) return;
+    var newEmail = prompt('Member email:', curEmail);
+    if (newEmail === null) return;
+    submitAction('updateMember', [curName, newName, newEmail], 'memberStatus', 'Member updated');
+  } else if (act === 'member-active') {
+    var actName = g('member');
+    var actEmail = g('email') || prompt('Confirm email to activate ' + actName + ':');
+    if (!actEmail) return;
+    submitAction('addMember', [actName, actEmail], 'memberStatus', actName + ' marked Active');
+  } else if (act === 'member-inactive') {
+    var inactName = g('member');
+    if (!confirm('Mark ' + inactName + ' as Inactive?')) return;
+    submitAction('removeMember', [inactName], 'memberStatus', inactName + ' marked Inactive');
+  } else if (act === 'member-delete') {
+    var delName = g('member');
+    if (!confirm('Permanently delete ' + delName + '?')) return;
+    submitAction('deleteMember', [delName], 'memberStatus', delName + ' deleted');
+  } else if (act === 'login-back') {
+    pendingLoginEmail = '';
+    clearInterval(otpCountdownTimer);
+    showLoginScreen();
+  } else if (act === 'resend-otp') {
+    var st3 = document.getElementById('loginStatus');
+    setStatus(st3, 'Sending...', '');
+    google.script.run
+      .withSuccessHandler(function () {
+        setStatus(st3, '', '');
+        startResendCountdown();
+        showToast('Code resent to ' + pendingLoginEmail, 'ok');
+      })
+      .withFailureHandler(function (err) {
+        setStatus(st3, 'Error: ' + errText(err), 'error');
+      })
+      .requestLoginOtp(pendingLoginEmail);
+  } else if (act === 'logout') {
+    var tok = authToken;
+    clearToken();
+    showLoginScreen();
+    if (tok) google.script.run.logout(tok);
+  } else if (act === 'view-status') {
+    managerMode = 'status';
+    applyManagerMode();
+    window.scrollTo(0, 0);
+  } else if (act === 'view-manager') {
+    managerMode = 'tools';
+    applyManagerMode();
+    window.scrollTo(0, 0);
+  } else if (act === 'load-history') {
+    loadHistory(g('prefix'));
+  } else if (act === 'send-weekly') {
+    submitAction('sendWeeklyStatusEmailsNow', [], 'manualStatus', 'Weekly status emails sent', false);
+  } else if (act === 'check-low') {
+    submitAction('checkLowBalanceAlertsNow', [], 'manualStatus', 'Low balance check finished', false);
+  } else if (act === 'send-summary') {
+    submitAction('sendMonthEndSummaryNow', [], 'manualStatus', 'Month end summary sent', false);
+  } else if (act === 'clear-month') {
+    if (!confirm('Clear current month entries after archiving?')) return;
+    var next = document.getElementById('nextMonthLabel').value;
+    submitAction('clearMonth', [next], 'clearStatus', 'Month cleared');
+  } else if (act === 'pick-member') {
+    var name = g('member');
+    var entry = currentData && mealState.date ? findMealEntry(currentData, mealState.date, name) : null;
+    if (entry) {
+      mealState.member = (mealState.member === name) ? null : name;
+    } else {
+      captureDraftValues();
+      var idx = mealState.draft.members.indexOf(name);
+      if (idx === -1) {
+        mealState.draft.members.push(name);
+      } else {
+        mealState.draft.members.splice(idx, 1);
+      }
+    }
+    setStatus(document.getElementById('mealStatus'), '', '');
+    refreshMealPanel();
+  } else if (act === 'unpick-member') {
+    captureDraftValues();
+    var nm = g('member');
+    var i2 = mealState.draft.members.indexOf(nm);
+    if (i2 !== -1) mealState.draft.members.splice(i2, 1);
+    delete mealState.draft.values[nm];
+    refreshMealPanel();
+  } else if (act === 'delete-meal') {
+    var dm = mealState.member;
+    var dd = mealState.date;
+    if (!confirm('Delete ' + dm + ' meal entry for ' + dd + '?')) return;
+    submitAction(
+      'deleteMealEntryByKey',
+      [dd, dm],
+      'mealStatus',
+      'Meal entry deleted',
+      true,
+      function () {
+        mealState.member = null;
+      }
+    );
+  } else if (act === 'edit-bazar') {
+    var na = prompt('Bazar amount on ' + g('date'), g('amount'));
+    if (na === null) return;
+    submitAction('updateBazarEntry', [g('row'), g('date'), g('m1'), g('m2'), na], null, 'Bazar entry updated');
+  } else if (act === 'edit-deposit') {
+    var nd2 = prompt('Deposit amount for ' + g('member') + ' on ' + g('date'), g('amount'));
+    if (nd2 === null) return;
+    submitAction('updateDepositEntry', [g('row'), g('date'), g('member'), nd2], null, 'Deposit updated');
+  } else if (act === 'delete-entry') {
+    if (!confirm('Delete this entry?')) return;
+    submitAction(g('fn'), [g('row')], null, 'Entry deleted');
+  }
+});
+
+function initApp() {
+  authToken = readStoredToken();
+  if (authToken) {
+    loadDashboard();
+  } else {
+    showLoginScreen();
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', initApp);
+} else {
+  initApp();
+}
+</script>
